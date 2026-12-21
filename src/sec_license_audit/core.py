@@ -61,10 +61,40 @@ def _tokens(expr):
     return re.findall(r"\(|\)|\bAND\b|\bOR\b|\bWITH\b|[A-Za-z0-9.+/-]+", expr or "")
 
 
+def _license_status(lic: str) -> str:
+    if lic in COPYLEFT or lic.startswith(("GPL", "AGPL", "LGPL")):
+        return "copyleft"
+    if lic in PERMISSIVE:
+        return "permissive"
+    return "unknown"
+
+
+def _combine_and(left: str, right: str) -> str:
+    if "copyleft" in (left, right):
+        return "copyleft"
+    if "unknown" in (left, right):
+        return "unknown"
+    if "mixed" in (left, right):
+        return "mixed"
+    return "permissive"
+
+
+def _combine_or(left: str, right: str) -> str:
+    if left == right:
+        return left
+    pair = {left, right}
+    if pair == {"permissive", "copyleft"} or ("mixed" in pair and "unknown" not in pair):
+        return "mixed"
+    if "copyleft" in pair:
+        return "copyleft"
+    return "unknown"
+
+
 class _Parser:
     def __init__(self, tokens):
         self.tokens = tokens
         self.pos = 0
+        self.licenses: set[str] = set()
 
     def peek(self):
         return self.tokens[self.pos] if self.pos < len(self.tokens) else None
@@ -87,7 +117,7 @@ class _Parser:
         while self.peek() == "OR":
             self.take("OR")
             right = self.parse_and()
-            value = value | right
+            value = _combine_or(value, right)
         return value
 
     def parse_and(self):
@@ -95,7 +125,7 @@ class _Parser:
         while self.peek() == "AND":
             self.take("AND")
             right = self.parse_atom()
-            value = value & right
+            value = _combine_and(value, right)
         return value
 
     def parse_atom(self):
@@ -104,35 +134,28 @@ class _Parser:
             value = self.parse_or()
             self.take(")")
             return value
-        if token is None:
-            raise ValueError("unexpected end of expression")
+        if token is None or token in {"AND", "OR", "WITH", ")"}:
+            raise ValueError(f"unexpected token: {token}")
         if self.peek() == "WITH":
             self.take("WITH")
-            self.take()  # exception identifier
-        return {token}
+            exc = self.take()
+            if exc is None or exc in {"AND", "OR", "WITH", "(", ")"}:
+                raise ValueError("missing exception identifier after WITH")
+        self.licenses.add(token)
+        return _license_status(token)
 
 
 def evaluate_expression(expression):
-    text = str(expression or "UNKNOWN")
+    text = str(expression or "").strip() or "UNKNOWN"
+    parser = _Parser(_tokens(text))
     try:
-        _Parser(_tokens(text)).parse()
+        status = parser.parse()
     except Exception:
         return LicenseVerdict(text, "unknown", (text,))
-    # Deterministic classification over all mentioned license ids:
-    mentioned = tuple(
-        sorted({tok for tok in _tokens(text) if tok not in {"AND", "OR", "WITH", "(", ")"}})
-    )
+    mentioned = tuple(sorted(parser.licenses))
     if not mentioned:
         return LicenseVerdict(text, "unknown", ())
-    if any(lic in COPYLEFT or lic.startswith(("GPL", "AGPL", "LGPL")) for lic in mentioned):
-        # OR with a permissive alternative is not automatically copyleft.
-        upper = text.upper()
-        if " OR " in upper and any(lic in PERMISSIVE for lic in mentioned):
-            return LicenseVerdict(text, "mixed", mentioned)
-        return LicenseVerdict(text, "copyleft", mentioned)
-    if all(lic in PERMISSIVE for lic in mentioned):
-        return LicenseVerdict(text, "permissive", mentioned)
-    return LicenseVerdict(text, "unknown", mentioned)
+    return LicenseVerdict(text, status, mentioned)
 
 
 @dataclass(frozen=True, slots=True)
